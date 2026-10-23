@@ -282,7 +282,9 @@ const r2 = (v) => Math.round(v * 100) / 100;
 // show the relative path when two files share a basename (line/24/x.svg vs filled/24/x.svg)
 function displayName(file) {
   const dup = files.filter((f) => basename(f) === basename(file)).length > 1;
-  return dup ? relative(process.cwd(), file) : basename(file);
+  if (!dup) return basename(file);
+  const rel = relative(process.cwd(), file);
+  return rel.startsWith('..') ? file.split(/[\\/]/).slice(-3).join('/') : rel; // short and unique enough to tell line/ from filled/
 }
 function checkFile(file) {
   const out = { file: displayName(file), path: file, src: '', errors: [], warns: [], infos: [], stats: {} };
@@ -308,6 +310,7 @@ function checkFile(file) {
   for (const el of elements) {
     if (FORBIDDEN.includes(el.tag)) E(`forbidden element <${el.tag}> — build cut-outs and shapes in the geometry itself`);
     if (el.attrs.transform) E(`transform on <${el.tag}> — bake it into coordinates`);
+    if (el.attrs['vector-effect']) E(`vector-effect on <${el.tag}> — the stroke stops scaling with the geometry, so every gap and padding breaks at other sizes`);
     if (el.attrs.opacity || el.attrs['fill-opacity'] || el.attrs['stroke-opacity']) E(`opacity on <${el.tag}> — icons are one solid colour`);
     if (el.attrs.id || el.attrs.class || el.attrs.style) W(`id/class/style on <${el.tag}> — strip it (ids collide when inlined)`);
     if (el.tag === 'g') W('<g> group — flatten it, children should carry geometry only');
@@ -336,6 +339,12 @@ function checkFile(file) {
     if (root.fill && root.fill !== 'currentColor') W(`root fill is "${root.fill}", use currentColor`);
   }
 
+  // transforms would make every measurement below wrong (24-grid numbers read as another grid)
+  if (elements.some((e) => e.attrs.transform)) {
+    I('geometry checks skipped: a transform is present, so coordinates would be measured on the wrong grid. Bake the transform into the coordinates, then re-run');
+    return out;
+  }
+
   // geometry
   const geoms = shapes.map((el) => ({ el, g: elementGeometry(el) }));
   const allNumbers = geoms.flatMap((x) => x.g.numbers);
@@ -344,7 +353,11 @@ function checkFile(file) {
 
   const half = mode === 'stroke' ? sw / 2 : 0;
   // ink half-width per element: a solid detail with stroke="none" has its ink edge on the path itself
-  const halfOf = (el) => (mode === 'stroke' && el.attrs.stroke !== 'none' ? sw / 2 : 0);
+  const halfOf = (el) => {
+    if (mode === 'stroke') return el.attrs.stroke !== 'none' ? sw / 2 : 0;
+    // a fill-root icon can still carry stroked children (mixed delivery)
+    return el.attrs.stroke && el.attrs.stroke !== 'none' ? num(el.attrs['stroke-width'], num(root['stroke-width'], 1)) / 2 : 0;
+  };
   const filledOf = (el) => mode === 'stroke' && el.attrs.fill !== undefined && el.attrs.fill !== 'none';
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   for (const { el, g } of geoms) { const h = halfOf(el); for (const sp of g.subpaths) for (const [x, y] of sp.pts) {
@@ -432,7 +445,7 @@ function checkFile(file) {
   const strokes = [], solids = [];
   for (const { el, g } of geoms) {
     const h = halfOf(el);
-    const solid = mode === 'fill' ? el.attrs.fill !== 'none' : filledOf(el);
+    const solid = mode === 'fill' ? (el.attrs.fill !== undefined ? el.attrs.fill !== 'none' : h === 0) : filledOf(el);
     if (solid) solids.push(g.subpaths.filter((sp) => sp.closed || sp.pts.length > 2).map((sp) => sp.pts)); // even-odd within one element
     if (h > 0) for (const sp of g.subpaths) {
       let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
@@ -467,11 +480,33 @@ function checkFile(file) {
       const d = dx || dy ? Math.hypot(dx, dy) : Math.min(x - lo, hi - x, y - lo, hi - y);
       if (d <= sw / 2) ref[iy * n + ix] = 1;
     }
+    // Only severe clumps are flagged: legitimately dense icons (a globe) and junctions reach ~1.4×,
+    // so moderate density is left to the visual blur row, where it can be judged against the set.
     out.stats.blurRatio = bp.peak / blurPeak(ref, n, R).peak;
     I(`blur test: darkest point ${r2(out.stats.blurRatio)}× the reference square's`);
-    if (out.stats.blurRatio > 1.5) W(`blur test: a dark clump near (${out.stats.blurAt.join(', ')}) is ${r2(out.stats.blurRatio)}× as dark as the reference square's darkest point — detail is packed too tight there; remove or space it`);
+    if (out.stats.blurRatio > 1.5) W(`blur test: a dark clump near (${out.stats.blurAt.join(', ')}) is ${r2(out.stats.blurRatio)}× as dark as the reference square's darkest point — detail is packed too tight there; remove or space it. (Only severe clumps are flagged; judge moderate density in the blur row.)`);
   }
   out.stats.inkArea = inkN * step * step;
+  { // silhouette = ink plus enclosed counters (flood-fill the background from the border)
+    const outside = new Uint8Array(n * n), stack = [];
+    for (let i = 0; i < n; i++) for (const c of [i, (n - 1) * n + i, i * n, i * n + n - 1]) if (!mask[c] && !outside[c]) { outside[c] = 1; stack.push(c); }
+    while (stack.length) {
+      const c = stack.pop(), x = c % n, y = (c - x) / n;
+      for (const d of [x > 0 ? c - 1 : -1, x < n - 1 ? c + 1 : -1, y > 0 ? c - n : -1, y < n - 1 ? c + n : -1])
+        if (d >= 0 && !mask[d] && !outside[d]) { outside[d] = 1; stack.push(d); }
+    }
+    out.stats.silhouette = outside.map((v) => (v ? 0 : 1));
+    out.stats.cell = step * step;
+  }
+  if (mode === 'fill') {
+    // outlined strokes: ink area ≈ stroke × centre-line length, and the contour runs both sides of it
+    const contour = geoms.reduce((t, { g }) => t + g.subpaths.reduce((u, sp) => u + length(sp.pts), 0), 0);
+    const est = contour ? (2 * out.stats.inkArea) / contour : 0;
+    out.stats.strokeEst = est;
+    const nested = geoms.some(({ g }) => g.subpaths.some((a, i) => g.subpaths.some((b, j) => i !== j && b.closed && inside(a.pts[0], b.pts))));
+    out.stats.open = !nested && est < size / 8;
+    if (est < size / 8) I(`estimated stroke ≈ ${r2(est)} (outlined geometry; read it as the set's stroke when measuring)`);
+  }
   out.stats.solidShare = inkN ? solidN / inkN : 0;
   out.stats.density = out.stats.inkArea / Math.pow(size - 2 * pad, 2);
   I(`ink covers ${Math.round(out.stats.density * 100)}% of the live area${mode === 'stroke' && solidN ? `, ${Math.round(out.stats.solidShare * 100)}% of it solid` : ''}`);
@@ -481,10 +516,14 @@ function checkFile(file) {
 
 // ---------- run ----------
 const results = files.map(checkFile);
+const precisionWarn = (r) => r.warns.find((w) => w.startsWith('coordinates with'));
+const setWidePrecision = results.length > 2 && results.filter(precisionWarn).length >= 0.8 * results.length;
+if (setWidePrecision) for (const r of results) r.warns = r.warns.filter((w) => !w.startsWith('coordinates with'));
 let errorCount = 0;
 for (const r of results) {
   const s = r.stats;
-  const head = s.mode ? `${s.mode}${s.stroke ? ' ' + s.stroke : ''} · ${s.size}px · ${s.parts ?? 0} parts` : '';
+  const sw_ = s.stroke ? ' ' + s.stroke : s.strokeEst && s.strokeEst < s.size / 8 ? ` (stroke ≈ ${r2(s.strokeEst)})` : '';
+  const head = s.mode ? `${s.mode}${sw_} · ${s.size}px · ${s.parts ?? 0} parts` : '';
   console.log(`\n${r.file}  ${head}`);
   for (const m of r.errors) console.log(`  ERROR ${m}`);
   for (const m of r.warns) console.log(`  WARN  ${m}`);
@@ -497,21 +536,24 @@ for (const r of results) {
 const ok = results.filter((r) => r.stats.size);
 if (ok.length > 1) {
   console.log('\nSET');
+  if (setWidePrecision) console.log('  WARN  most files have coordinates past 3 decimals — fix it once in the export step (SVGO floatPrecision: 3), not per icon');
+  const ests = ok.map((r) => r.stats.strokeEst).filter((v, i) => v && ok[i].stats.mode === 'fill' && v < ok[i].stats.size / 8).sort((a, b) => a - b);
+  if (ests.length >= 3) console.log(`  info  outlined set: median estimated stroke ≈ ${r2(ests[Math.floor(ests.length / 2)])}`);
   const uniq = (f) => [...new Set(ok.map(f))];
   const sizes = uniq((r) => r.stats.size), modes = uniq((r) => r.stats.mode);
   const strokes = uniq((r) => r.stats.stroke), caps = uniq((r) => r.stats.cap), joins = uniq((r) => r.stats.join);
   if (sizes.length > 1) console.log(`  WARN  mixed canvas sizes: ${sizes.join(', ')} — compare icons of one size at a time`);
-  if (modes.length > 1 && !pair) console.log(`  WARN  mixed stroke and fill files: ${modes.join(', ')} — fine for outline/filled pairs, not within one style`);
+  if (modes.length > 1 && !pair) console.log(`  info  mixed stroke and fill files: ${modes.join(', ')} — expected for line/filled pairs and for filled rows holding exact copies (slashed, open-line icons); a problem only within one style`);
   if (sizes.length === 1 && strokes.filter(Boolean).length > 1) { console.log(`  ERROR mixed stroke widths at one size: ${strokes.join(', ')}`); errorCount++; }
   if (caps.filter(Boolean).length > 1) console.log(`  WARN  mixed linecaps: ${caps.join(', ')}`);
   if (joins.filter(Boolean).length > 1) console.log(`  WARN  mixed linejoins: ${joins.join(', ')}`);
   // density: open-line glyphs (plus, x, chevrons, arrows) only compare with each other
-  for (const [mode, open] of [['stroke', false], ['stroke', true], ['fill', false]]) {
-    const grp = ok.filter((r) => r.stats.mode === mode && (mode === 'fill' || !!r.stats.open === open));
+  for (const [mode, open] of [['stroke', false], ['stroke', true], ['fill', false], ['fill', true]]) {
+    const grp = ok.filter((r) => r.stats.mode === mode && !!r.stats.open === open);
     const ds = grp.map((r) => r.stats.density).sort((a, b) => a - b);
     if (ds.length < 3) continue;
     const med = ds[Math.floor(ds.length / 2)];
-    const what = mode === 'fill' ? 'filled icons' : open ? 'open-line glyphs' : 'closed-shape icons';
+    const what = open ? `open-line glyphs (${mode})` : `closed-shape icons (${mode})`;
     for (const r of grp) {
       const k = r.stats.density / med;
       if (k > 1.6) console.log(`  WARN  ${r.file} carries ${r2(k)}× the median ink of the set's ${what} — too dense, remove detail`);
@@ -537,9 +579,11 @@ if (sheetPath) {
   const cell = (svg, px, cls = '') => `<div class="ic ${cls}" style="width:${px}px;height:${px}px">${svg}</div>`;
   // blind row first: new icons only, shuffled, no captions — crop this for cold naming by a fresh agent
   const shuffled = icons.map((i, k) => ({ i, k: (k * 7919) % 101 })).sort((a, b) => a.k - b.k).map((x) => x.i);
-  const blind = `<section id="blind"><h2>blind (no names): crop this row for cold naming</h2>${[16, 24].map((px) => `<div class="row" style="margin-bottom:12px">${shuffled.map((i) => cell(i.svg, px)).join('')}</div>`).join('')}</section>`;
+  const blindPx = [...new Set([16, size])];
+  const blind = `<section id="blind"><h2>blind (numbers, no names): crop this section for cold naming</h2>${blindPx.map((px) => `<div class="row" style="margin-bottom:12px">${shuffled.map((i, k) => `<figure>${cell(i.svg, px)}<figcaption>${k + 1}</figcaption></figure>`).join('')}</div>`).join('')}</section>`;
+  console.log(`\nblind order: ${shuffled.map((i, k) => `${k + 1} = ${i.name}`).join(', ')}`);
   const rows = [16, 20, 24, 32, 48].map((px) => `<section><h2>${px}px</h2><div class="row">${all.map((i) => `<figure>${cell(i.svg, px)}<figcaption>${i.name}</figcaption></figure>`).join('')}</div></section>`).join('');
-  const blur = `<section><h2>blur test (24px) — no icon should look darker or lighter than the references</h2><div class="row">${all.map((i) => `<figure>${cell(i.svg, 24, 'blur')}<figcaption>${i.name}</figcaption></figure>`).join('')}</div></section>`;
+  const blur = `<section><h2>blur test (${size}px, the files' own canvas) — no icon should look darker or lighter than the references</h2><div class="row">${all.map((i) => `<figure>${cell(i.svg, size, 'blur')}<figcaption>${i.name}</figcaption></figure>`).join('')}</div></section>`;
   const grid = `<section><h2>${size}-grid overlay at 10×</h2><div class="row">${icons.map((i) => `<figure><div class="ic big" style="width:${size * 10}px;height:${size * 10}px;background-size:10px 10px">${i.svg}<div class="live" style="inset:${pad10(u)}px"></div></div><figcaption>${i.name}</figcaption></figure>`).join('')}</div></section>`;
   function pad10(unit) { return paddingAt24 * unit * 10; }
   const html = `<!doctype html><meta charset="utf-8"><title>Icon sheet</title><style>
@@ -549,11 +593,11 @@ section{margin-bottom:28px}h2{font-size:12px;font-weight:600;color:#666;margin:0
 figure{margin:0;display:flex;flex-direction:column;align-items:center;gap:6px}
 figcaption{color:#888;font-size:10px;max-width:90px;text-align:center;overflow-wrap:anywhere}
 .ic{position:relative;display:block}.ic svg{width:100%;height:100%;display:block}
-.blur svg{filter:blur(1.2px)}
+.blur svg{filter:blur(${1.5 * size / 24}px)}
 .big{background-image:linear-gradient(#0000000f 1px,transparent 1px),linear-gradient(90deg,#0000000f 1px,transparent 1px);outline:1px solid #ddd}
 .live{position:absolute;outline:1px dashed #e5484d88;pointer-events:none}
 .dark{background:#111;color:#eee;padding:16px;border-radius:8px}
-</style>${blind}${rows}${blur}<section class="dark"><h2>on dark, 24px</h2><div class="row">${all.map((i) => `<figure>${cell(i.svg, 24)}<figcaption>${i.name}</figcaption></figure>`).join('')}</div></section>${grid}`;
+</style>${blind}${rows}${blur}<section class="dark"><h2>on dark, ${size}px</h2><div class="row">${all.map((i) => `<figure>${cell(i.svg, size)}<figcaption>${i.name}</figcaption></figure>`).join('')}</div></section>${grid}`;
   writeFileSync(sheetPath, html);
   console.log(`\nsheet → ${sheetPath} (open it; capture rows with a zoomed crop, never a scaled-down full page; give the #blind row alone to a fresh agent for naming)`);
 }
@@ -566,8 +610,15 @@ if (pair) {
     console.log('  ok    identical files: an icon with no filled form (open lines, already solid, or slashed), filled sibling = exact copy');
   } else if (L.stats.ink && F.stats.ink) {
     const d = Math.max(...['minX', 'minY', 'maxX', 'maxY'].map((k) => Math.abs(L.stats.ink[k] - F.stats.ink[k])));
-    if (d > 0.1 + EPS) { console.log(`  ERROR silhouettes differ by up to ${r2(d)}px — the filled icon must fill the line icon's outer shape exactly, or switching states jumps`); errorCount++; }
-    else console.log(`  ok    silhouettes match (within ${r2(d)}px)`);
+    // compare the whole outline, not just the boxes: area inside one silhouette but not the other
+    let diff = 0, area = 0;
+    if (L.stats.silhouette && F.stats.silhouette && L.stats.size === F.stats.size) {
+      for (let i = 0; i < L.stats.silhouette.length; i++) { area += L.stats.silhouette[i]; if (L.stats.silhouette[i] !== F.stats.silhouette[i]) diff++; }
+    }
+    const share = area ? diff / area : 0;
+    if (d > 0.1 + EPS) { console.log(`  ERROR silhouettes differ by up to ${r2(d)}px at the edges — the filled icon must fill the line icon's outer shape exactly, or switching states jumps`); errorCount++; }
+    else if (share > 0.03) { console.log(`  ERROR the boxes match but ${Math.round(share * 100)}% of the outline area differs — a curve or corner of the filled shape is off the line icon's outer edge`); errorCount++; }
+    else console.log(`  ok    silhouettes match (edges within ${r2(d)}px, outline area within ${Math.round(share * 100)}%)`);
     if ((L.stats.solidShare || 0) > 0.25) console.log(`  WARN  the line icon is already ${Math.round(L.stats.solidShare * 100)}% solid — the pair won't read as two states`);
     const k = F.stats.inkArea / (L.stats.inkArea || 1);
     console.log(`  info  filled carries ${r2(k)}× the line icon's ink`);
@@ -598,27 +649,31 @@ if (sheetSvgPath) {
   const colour = (attrs, c) => attrs.map(([k, v]) => `${k}="${v === 'currentColor' ? c : v}"`).join(' ');
   const glyph = (it, x, y, px, c) => `<g transform="translate(${x} ${y}) scale(${px / it.size})" ${colour(it.attrs, c)}>${it.inner.replace(/currentColor/g, c)}</g>`;
   const order = items.map((it, k) => ({ it, k: (k * 7919) % 101 })).sort((a, b) => a.k - b.k).map((x) => x.it);
+  if (!sheetPath) console.log(`\nblind order: ${order.map((it, k) => `${k + 1} = ${it.name}`).join(', ')}`);
   const col = 64, W = Math.max(400, (items.length + 2) * col + 40);
   let y = 20, body = '';
   const label = (t, yy) => `<text x="20" y="${yy}" font-family="system-ui, sans-serif" font-size="11" fill="#777">${t}</text>`;
-  body += label('blind (no names): crop for cold naming', y); y += 14;
-  for (const px of [16, 24]) { order.forEach((it, i) => { body += glyph(it, 20 + i * col, y, px, '#000'); }); y += px + 14; }
+  body += label('blind (numbers, no names): crop for cold naming', y); y += 14;
+  for (const px of [...new Set([16, rsz])]) {
+    order.forEach((it, i) => { body += glyph(it, 20 + i * col, y, px, '#000'); body += `<text x="${20 + i * col}" y="${y + px + 11}" font-family="system-ui, sans-serif" font-size="9" fill="#999">${i + 1}</text>`; });
+    y += px + 20;
+  }
   for (const px of [16, 20, 24, 48]) {
     y += 10; body += label(`${px}px`, y); y += 8;
     items.forEach((it, i) => { body += glyph(it, 20 + i * col, y, px, '#000'); body += `<text x="${20 + i * col}" y="${y + px + 12}" font-family="system-ui, sans-serif" font-size="9" fill="#999">${it.name.slice(0, 11)}</text>`; });
     y += px + 20;
   }
   // blur row: the icons next to the reference circle and square, gaussian σ = 1/16 of 24px
-  y += 10; body += label('blur test, 24px: nothing darker or lighter than the references, no dark clumps, silhouette still reads', y); y += 8;
+  y += 10; body += label(`blur test, ${rsz}px: nothing darker or lighter than the references, no dark clumps, silhouette still reads`, y); y += 8;
   body += '<g filter="url(#blur)">';
-  [...refs, ...items].forEach((it, i) => { body += glyph(it, 20 + i * col, y, 24, '#000'); });
+  [...refs, ...items].forEach((it, i) => { body += glyph(it, 20 + i * col, y, rsz, '#000'); });
   body += '</g>';
-  y += 44;
+  y += rsz + 20;
   y += 10; body += `<rect x="10" y="${y}" width="${W - 20}" height="52" rx="8" fill="#111"/>`;
-  body += `<text x="20" y="${y + 16}" font-family="system-ui, sans-serif" font-size="11" fill="#aaa">on dark, 24px</text>`;
-  items.forEach((it, i) => { body += glyph(it, 20 + i * col, y + 22, 24, '#fff'); });
+  body += `<text x="20" y="${y + 16}" font-family="system-ui, sans-serif" font-size="11" fill="#aaa">on dark, ${rsz}px</text>`;
+  items.forEach((it, i) => { body += glyph(it, 20 + i * col, y + 22, rsz, '#fff'); });
   y += 62;
-  writeFileSync(sheetSvgPath, `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${y}" viewBox="0 0 ${W} ${y}"><defs><filter id="blur" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="1.5"/></filter></defs><rect width="${W}" height="${y}" fill="#fff"/>${body}</svg>`);
+  writeFileSync(sheetSvgPath, `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${y}" viewBox="0 0 ${W} ${y}"><defs><filter id="blur" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="${1.5 * rsz / 24}"/></filter></defs><rect width="${W}" height="${y}" fill="#fff"/>${body}</svg>`);
   console.log(`\nsvg sheet → ${sheetSvgPath} (import into Figma or Paper, then screenshot: no local server needed)`);
 }
 

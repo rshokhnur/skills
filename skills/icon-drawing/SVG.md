@@ -24,9 +24,9 @@ Filled or outlined icon (filled variants, icon fonts, sets that ship outlines):
 
 - **Presentation lives on the root, once.** Children carry geometry only. This is how Lucide enforces one weight: its pipeline deletes every child stroke attribute and re-applies the root's.
 - **Allowed children:** `path`, `circle`, `rect` (with `rx`), `line`, `polyline`, `polygon`, `ellipse`. Prefer primitives where they exist: they are exact, readable, and easy to check. Use paths for everything else.
-- **One exception to "children carry geometry only":** a solid detail inside a stroke icon. Prefer the stroke trick (see "Dots"). Otherwise use `<circle … fill="currentColor" stroke="none"/>`.
+- **One exception to "children carry geometry only":** a solid detail inside a stroke icon (a dot, a keyhole, a play triangle) carries `fill="currentColor" stroke="none"`. See "Dots".
 - **When matching a set, copy its root exactly,** including attribute order. Some sets forbid primitives (Tabler: paths only, no `z` in outlines).
-- **Precision.** Write integers and halves where the plan puts them. Computed points (intersections, points on circles) get at most 3 decimals.
+- **Precision.** Write integers and halves where the plan puts them. Computed points (intersections, points on circles) get at most 3 decimals in shipped files. Templates that ask for more (Apple's SF Symbols) are authoring masters; round at export.
 
 ## Stroke arithmetic
 
@@ -66,6 +66,8 @@ H x+r A r r 0 0 1 x y+h-r V y+r A r r 0 0 1 x+r y Z
 - **Radius too small for the chord:** SVG silently enlarges it, so a typo becomes a semicircle instead of an error. Check that chord ≤ 2r.
 - **Radius 0:** the arc becomes a straight line.
 
+**Curves.** Prefer arcs and quadratics; when cubics meet, keep their handles on one straight line through the joint (no kinks); never add control points the shape doesn't need. A round join only rounds the outside of a corner: corners still need a real radius.
+
 **Cubic quarter circle,** for targets without arcs, such as Figma's `vectorPaths`: the handle length is 0.5523 × r. For an arc of angle φ, the handle is (4/3)·tan(φ/4)·r.
 
 **Line meets circle,** used to compute cut points for gaps and knock-outs. For a line through P with direction d (unit vector) and a circle centre C with radius R: solve `|P + t·d − C| = R`. With `f = P − C`: `t = −(f·d) ± √((f·d)² − (|f|² − R²))`. Use R = the front shape's centre-line distance plus gap plus stroke, so the back line stops leaving exactly one gap of clear space.
@@ -74,10 +76,10 @@ H x+r A r r 0 0 1 x y+h-r V y+r A r r 0 0 1 x+r y Z
 
 - **One continuous stroke = one subpath.** Corners then get a real round join. Two separate segments meeting at a point leave a visible notch at large sizes.
 - **T-junction:** the stem's endpoint is a point on the other element's centre-line, computed exactly, with the same numbers written in both elements. The checker flags any endpoint that lands within stroke/2 of another element without touching it.
-- **Crossing strokes (×, a globe's equator):** a mid-segment crossing is fine and the checker accepts it. Arms drawn from a shared centre are equally clean. The × spans less than the + (6.5–17.5 against 5–19 at 24), because diagonals look longer and heavier.
+- **Crossing strokes (×, a globe's equator):** a mid-segment crossing is fine and the checker accepts it. Arms drawn from a shared centre are equally clean. The × spans less than the + (Lucide: 6–18 against 5–19 at 24), because diagonals look longer and heavier.
 - **Arrow:** shaft `M5 12 H19` and head `M12 5 L19 12 L12 19`. The tip (19,12) is shared exactly. Or draw the whole arrow as one path.
 - **Overlap:** never draw the hidden part of the back object. Stop its path at the cut points computed above. Lucide's "copy" icon draws only the visible part of the back sheet.
-- **Slash ("off"):** draw the slash `M3 3 L21 21` at padding 2 (`M2 2 L22 22` in a padding-1 set like Lucide). Split the base geometry where it comes within (gap + stroke) of the slash on one side, and leave those fragments out. Fragment endpoints become computed decimals, and that is correct.
+- **Slash ("off"):** draw the slash `M3 3 L21 21` at padding 2 (`M2 2 L22 22` in a padding-1 set like Lucide). Split the base geometry where its centre-line comes within stroke + clear space of the slash's centre-line (perpendicular distance; see CONSTRUCTION.md), and leave those fragments out. Fragment endpoints become computed decimals, and that is correct.
 
 ## Dots
 
@@ -89,12 +91,12 @@ H x+r A r r 0 0 1 x y+h-r V y+r A r r 0 0 1 x+r y Z
 
 Without an outline-stroke tool, build the filled glyph as one compound path with `fill-rule="evenodd"`:
 
-1. **Silhouette.** Offset the outline's centre-line outward by stroke/2. A circle of r 9 becomes r 10. A rect of x4 w16 rx2 becomes x3 w18 rx3.
+1. **Silhouette.** Offset the outline's centre-line outward by stroke/2. A circle of r 9 becomes r 10. A rect of x4 w16 rx2 becomes x3 w18 rx3. Offsets of arcs and lines are exact; offsets of cubics are not. When a filled variant is planned, build closed bodies from arcs and lines, or derive the filled version in Figma (outline stroke).
 2. **Holes,** one subpath each, inside the silhouette:
    - **Circle:** two arcs.
    - **Straight knock-out line** of width k from A to B: a capsule. Offset ±k/2 along the normal, with semicircle arcs at the ends. For a horizontal line from x1 to x2 at y: `M x1 y-k/2 H x2 A k/2 k/2 0 0 1 x2 y+k/2 H x1 A k/2 k/2 0 0 1 x1 y-k/2 Z`.
    - **Polyline knock-out** (a check mark inside a disc): offsetting a bent polyline by hand is error-prone. Either keep the outline icon as the "filled" state, or build it in Figma (outline stroke, then subtract, then flatten). Don't approximate.
-3. **Nonzero instead of evenodd:** each hole must run in the opposite direction to the silhouette. Native `rect` and `circle` run clockwise, so holes use sweep 0.
+3. **Nonzero for fonts and converters:** some icon-font pipelines drop `fill-rule`, so evenodd holes fill in. For those targets use nonzero with direction-correct holes: each hole must run in the opposite direction to the silhouette. Native `rect` and `circle` run clockwise, so holes use sweep 0.
 
 ## Workflow: code
 
@@ -136,15 +138,24 @@ Paper has no booleans, outline stroke or shape-to-path, so all cut-outs must alr
 5. Run the checker on the SVG string. Then `get_screenshot` the icon at 1× and enlarged, next to existing icons in the file.
 6. Call `finish_working_on_nodes` when done.
 
+## Extracting icons from code (for review)
+
+The checker reads `.svg` files. When icons live in components or glyph maps, extract them first, into a scratch folder, never into the project:
+
+1. **Find the source of truth.** It's usually a glyph map (path strings per name, sometimes per size) or one component per icon. Read how size changes the output: some sets swap a separate master per size, others scale one drawing and change the stroke.
+2. **Render, don't hand-convert.** Write a small script that imports the map or renders each component to static markup (for example `renderToStaticMarkup` from `react-dom/server`, run with `tsx`) at each shipped size. Then write one file per icon per size: `24/<name>.svg`, `20/<name>.svg`. Hand-converting JSX attributes is where geometry silently changes.
+3. **Keep what ships.** If a component wraps a master in `<g transform="scale(…)">`, extract it as is. The checker reports the transform and skips measurements that would be wrong. Bake the scale into a separate copy only if you need the numbers.
+4. **Run once per size folder,** with that set's `--padding`. Sheets and blur rows then show each master at its own size.
+
 ## Blur test
 
-The same check in every tool: icons at 24px beside the reference circle and square, blurred by a gaussian of about σ 1.5px (1/16 of the canvas). Screenshot the row with a zoomed crop.
+The same check in every tool: icons at their canvas size beside the reference circle and square, blurred by a gaussian of σ = 1/16 of the canvas (1.5px at 24, 1.25 at 20, 1 at 16). Screenshot the row at true pixels.
 
 - **HTML sheet (`--sheet`):** the "blur test" row is already blurred with CSS.
 - **SVG sheet (`--sheet-svg`):** the blur row uses an SVG `feGaussianBlur`. If Figma drops the filter on import, apply the Figma recipe to that row.
 - **Figma:** duplicate the row of icons, including the references. Set `node.effects = [{ type: 'LAYER_BLUR', radius: 3, visible: true }]` on the duplicate frame; Figma's blur radius is about twice the gaussian σ. Screenshot it, then delete the duplicate.
 - **Paper:** duplicate the row with `duplicate_nodes`, then `update_styles` with `filter: blur(1.5px)` on the duplicate. Screenshot it, then delete it.
-- **Numbers, with no render at all:** the checker blurs each stroke icon's ink map the same way and compares the darkest point with the reference square's. Above 1.5× it warns, with the location of the clump.
+- **Numbers, as a safety net:** the checker blurs each stroke icon's ink map the same way and compares the darkest point with the reference square's. Above 1.5× it warns, with the location. That catches only severe clumps: a dense but legitimate icon (a globe) reaches about 1.3–1.4×, the same as a moderately cramped one. The visual row is still required.
 
 ## SVGO for icons
 
@@ -158,12 +169,14 @@ export default {
       convertShapeToPath: false, // keep circle/rect/line: exact and readable
       mergePaths: false,         // keep elements separate: editable, checkable
     } } },
-    { name: 'removeAttrs', params: { attrs: '(fill|stroke.*)', elemSeparator: ':' } }, // stroke sets only; re-add the root attrs after
+    // Strip stroke styling designers left on children; keep fill/stroke="none" so solid details survive.
+    { name: 'removeAttrs', params: { attrs: '(stroke-width|stroke-linecap|stroke-linejoin|stroke-miterlimit)' } },
   ],
 };
 ```
 
 - **Never remove the `viewBox`.** It is what makes the icon scale. SVGO v4 no longer removes it by default; don't enable `removeViewBox`.
+- **Don't copy Lucide's `removeAttrs: (fill|stroke.*)`.** It deletes `fill="currentColor"` from children, and every solid dot or detail vanishes.
 - **Dots survive** only if the path keeps its zero-length segment. Re-render after optimising and check that every dot is still there.
 - **Re-run the checker after optimising.** Rounding can open a junction that was exact before.
 
