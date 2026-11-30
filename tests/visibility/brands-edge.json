@@ -1,0 +1,2 @@
+{"brand":{"name":"Acme CRM","aliases":["Acme CRM","Acme"],"domains":["acme.com","github.com/acmecrm"],"exclude":["Acme Corp Anvils"]},
+ "competitors":[{"name":"HubSpot","aliases":["HubSpot"],"domains":["hubspot.com"]},{"name":"Pipedrive","aliases":["Pipedrive"],"domains":["pipedrive.com"]}]}
