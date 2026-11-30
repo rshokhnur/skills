@@ -14,6 +14,14 @@ npx skills@latest add rshokhnur/skills
 
 Works with Claude Code, Cursor, Codex, OpenCode, Gemini CLI, and 20+ other agents.
 
+One skill, one agent, no prompts (what a coding agent should run):
+
+```bash
+npx skills@latest add rshokhnur/skills --skill text-layout --agent claude-code -y
+```
+
+It installs into the current project (`.claude/skills/<name>/`) and writes `skills-lock.json`, which you can commit. Add `-g` to install for your user instead. `--list` shows the skill names.
+
 ## Why use it?
 
 Agents don't have taste. They know every pattern and pick the median one: "Successfully saved!" in a toast, "Are you sure?" with OK and Cancel, `text-overflow: ellipsis` that never draws because the flex item refuses to shrink, a heading that strands its last word on a line of its own.
